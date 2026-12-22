@@ -15,6 +15,34 @@ image=outline-web-manager:1.0.0-amd64
 release=https://raw.githubusercontent.com/HoganReade/outline-web-manager-dist/04751717118bb691a296c1e882343b56954ac6c9
 checksum=bb7ef7c34589e4a9c6d092dffa3248f8ccaa829f1b931047d30941278c1a0a7a
 project=outline_web_manager
+cli=/usr/local/bin/owm
+cli_sha=b6e1072c959504d9025942599d0f945780b44f69eb39abee8f709a4d644f4eaa
+cli_source=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/owm.py
+
+install_cli() (
+  umask 077
+  local staged
+  if [[ -e $cli || -L $cli ]]; then
+    [[ -f $cli && ! -L $cli && $(stat -c %u "$cli") == 0 &&
+       $(sha256sum "$cli" | cut -d' ' -f1) == "$cli_sha" ]] ||
+      die '已有其他版本或同名 owm，不会覆盖。'
+    "$cli" --check-install
+    return
+  fi
+  [[ -d /usr/local/bin ]] || install -d -m 755 /usr/local/bin
+  staged=$(mktemp "${cli}.XXXXXXXX")
+  trap 'rm -f -- "$staged"' EXIT
+  if [[ -f $cli_source ]]; then
+    cp -- "$cli_source" "$staged"
+  else
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 90 \
+      https://raw.githubusercontent.com/HoganReade/outline-web-manager-dist/v1.2.0/owm.py -o "$staged"
+  fi
+  printf '%s  %s\n' "$cli_sha" "$staged" | sha256sum -c - || die '管理工具校验失败。'
+  chmod 755 "$staged"
+  "$staged" --check-install || die '管理工具自检失败。'
+  ln -- "$staged" "$cli"
+)
 
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 step() { stage=$1; printf '\n[%s/6] %s\n' "$1" "$2"; }
@@ -40,7 +68,7 @@ check_docker() {
 check_pending() {
   [[ ! -e $app/installed ]] || die '已经完成部署，不会重置密码。'
   [[ ! -L $app && -f $app/pending && $(stat -c %u:%a "$app") == 0:700 &&
-     $(<"$app/pending") == "panel-1.1.0 $domain $checksum" ]] || die '面板目录已存在或版本、域名不同，拒绝覆盖。'
+     $(<"$app/pending") == "panel-1.2.0 $domain $checksum" ]] || die '面板目录已存在或版本、域名不同，拒绝覆盖。'
   [[ ! -e "$site" || -f $app/site-created ]] || die '检测到其他站点，拒绝覆盖。'
 }
 
@@ -53,8 +81,6 @@ check_host() {
     debian:12|debian:13|ubuntu:22.04|ubuntu:24.04) ;;
     *) die '支持 Debian 12/13 或 Ubuntu 22.04/24.04。' ;;
   esac
-  exec 9>/run/lock/owm-install.lock
-  flock -n 9 || die '已有安装进程。'
   if [[ -e $app || -L $app ]]; then
     check_pending
     return
@@ -73,7 +99,7 @@ check_host() {
   [[ -z $listening ]] || die '面板需要空闲的 80、443、3000 TCP 端口，现有服务不会被替换。'
   if command -v docker >/dev/null; then check_docker; fi
   install -d -m 700 "$app"
-  printf 'panel-1.1.0 %s %s\n' "$domain" "$checksum" > "$app/pending"
+  printf 'panel-1.2.0 %s %s\n' "$domain" "$checksum" > "$app/pending"
 }
 
 packages() {
@@ -263,6 +289,21 @@ PY
 }
 
 main() {
+  [[ $EUID == 0 ]] || die '请以 root 执行。'
+  [[ $# == 0 || ($# == 1 && $1 == --cli-only) ]] || die '用法：bash install.sh [--cli-only]'
+  exec 9>>/run/lock/owm-install.lock
+  flock -n 9 || die '已有安装或管理进程。'
+  if [[ -f $app/installed ]]; then
+    install_cli
+    printf '已接入管理工具 v1.2.0，输入 owm 打开菜单。\n'
+    if [[ $# == 0 ]]; then
+      exec 9>&-
+      exec "$cli" </dev/tty
+    fi
+    return
+  fi
+  [[ $# == 0 ]] || die '未检测到已完成的纯面板安装。'
+  [[ ! -e $cli && ! -L $cli ]] || die '已有同名管理工具，请先检查。'
   step 1 '检查系统和域名'
   printf "仅安装管理面板。继续即同意 Let's Encrypt 订户协议：https://letsencrypt.org/repository/\n" >/dev/tty
   read -r -p '已解析的面板域名（如 panel.example.com）：' domain </dev/tty
@@ -302,12 +343,19 @@ main() {
     die '公网登录页不可用。请检查 DNS、Cloudflare SSL 模式和防火墙。'
   [[ $(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "https://$domain/api/keys") == 401 ]] ||
     die '公网鉴权检查未通过。'
+  # Do not mark a fresh install as delivered before the CLI passes validation.
+  (
+    mv pending installed
+    trap 'mv installed pending' EXIT
+    install_cli
+    trap - EXIT
+  )
   mapfile -t login < .first-login
   printf '\n部署成功。请立即保存到密码管理器，密码仅显示一次。\n地址：https://%s/login\n用户名：%s\n密码：%s\n' \
     "$domain" "${login[0]}" "${login[1]}" >/dev/tty
   printf '登录后在「设置 → 修改管理服务器」粘贴你自己的 Outline 管理 JSON。\n' >/dev/tty
-  mv pending installed
+  printf '输入 owm 打开管理菜单。\n' >/dev/tty
   rm -- .first-login
 }
 
-if [[ ${BASH_SOURCE[0]:-"$0"} == "$0" ]]; then main; fi
+if [[ ${BASH_SOURCE[0]:-"$0"} == "$0" ]]; then main "$@"; fi
